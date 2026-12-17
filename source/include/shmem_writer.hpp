@@ -16,7 +16,11 @@ public:
     ~ShmemWriter();
 
     bool initialize();
-    bool write_data(const std::vector<double>& data, uint32_t ndim, const std::vector<uint32_t>& dims, uint16_t data_id = 0);
+    // Waits up to timeout_ms for the reader to free the buffer (sem_ack).
+    // timeout_ms < 0 means WRITE_TIMEOUT_SEC; 0 means a single non-blocking
+    // attempt. On timeout returns false with errno == ETIMEDOUT.
+    bool write_data(const std::vector<double>& data, uint32_t ndim, const std::vector<uint32_t>& dims,
+                    uint16_t data_id = 0, int timeout_ms = -1);
     void cleanup();
 
 private:

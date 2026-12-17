@@ -106,3 +106,33 @@ def test_receive_acks_when_read_raises(monkeypatch):
     with pytest.raises(RuntimeError):
         reader.receive()
     assert reader.sem_ack.released == 1
+
+
+def test_receive_reattaches_when_writer_recreated(monkeypatch):
+    array, reader = valid_frame()
+    waits = iter([False, True])
+    monkeypatch.setattr(reader, "wait_for_data", lambda timeout=None: next(waits))
+    monkeypatch.setattr(reader, "writer_recreated", lambda: True)
+    reopened = []
+    monkeypatch.setattr(reader, "reopen", lambda: reopened.append(1) or True)
+    np.testing.assert_array_equal(reader.receive(reopen_check_sec=0.01), array)
+    assert reopened == [1]
+    assert reader.sem_ack.released == 1
+
+
+def test_receive_does_not_reattach_when_writer_unchanged(monkeypatch):
+    array, reader = valid_frame()
+    waits = iter([False, False, True])
+    monkeypatch.setattr(reader, "wait_for_data", lambda timeout=None: next(waits))
+    monkeypatch.setattr(reader, "writer_recreated", lambda: False)
+    monkeypatch.setattr(reader, "reopen", lambda: pytest.fail("unexpected reopen"))
+    np.testing.assert_array_equal(reader.receive(reopen_check_sec=0.01), array)
+
+
+def test_writer_recreated_detects_inode_change(monkeypatch):
+    _, reader = valid_frame()
+    reader._identity = (1, 2, 3)
+    monkeypatch.setattr(reader, "_current_identity", lambda: (1, 2, 3))
+    assert not reader.writer_recreated()
+    monkeypatch.setattr(reader, "_current_identity", lambda: (1, 9, 3))
+    assert reader.writer_recreated()

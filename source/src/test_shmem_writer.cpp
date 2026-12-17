@@ -2,6 +2,8 @@
 #include <iostream>
 #include <vector>
 #include <thread>
+#include <cerrno>
+#include <chrono>
 #include <atomic>
 #include <semaphore.h>
 #include <fcntl.h>
@@ -210,6 +212,27 @@ static void test_write_roundtrip() {
 }
 
 // -------------------------------------------------------------------------
+// Test 9: write_data() with a short timeout returns quickly with ETIMEDOUT
+//         when no reader has freed the buffer
+// -------------------------------------------------------------------------
+static void test_write_short_timeout() {
+    ShmemWriter w(SHM, SZ, SEM, SEM_ACK);
+    w.initialize();
+    std::vector<double>   data = {1.0, 2.0};
+    std::vector<uint32_t> dims = {2};
+    // First write consumes the initial sem_ack (=1); nobody acknowledges it.
+    bool first = w.write_data(data, 1, dims, 0, 100);
+    auto t0 = std::chrono::steady_clock::now();
+    bool second = w.write_data(data, 1, dims, 0, 100);
+    int saved_errno = errno;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - t0).count();
+    CHECK("short timeout: first write succeeds (buffer initially free)", first);
+    CHECK("short timeout: second write fails with ETIMEDOUT", !second && saved_errno == ETIMEDOUT);
+    CHECK("short timeout: returns within ~100 ms (< 1 s)", ms < 1000);
+}
+
+// -------------------------------------------------------------------------
 int main() {
     std::cout << "=== ShmemWriter unit tests ===" << std::endl << std::endl;
 
@@ -235,6 +258,9 @@ int main() {
     std::cout << std::endl;
 
     test_write_roundtrip();
+    std::cout << std::endl;
+
+    test_write_short_timeout();
     std::cout << std::endl;
 
     std::cout << "=== Results: " << passed << " passed, " << failed << " failed ===" << std::endl;

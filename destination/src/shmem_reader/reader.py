@@ -1,16 +1,21 @@
 """POSIX shared memory reader."""
 
+import os
 import sys
 import time
 import math
 import mmap
 import struct
-from posix_ipc import SharedMemory, Semaphore, ExistentialError, BusyError
+from posix_ipc import (SharedMemory, Semaphore, ExistentialError, BusyError,
+                       SEMAPHORE_TIMEOUT_SUPPORTED)
 import numpy as np
 
 # Upper bound on ndim accepted from a frame header (numpy's historical limit)
 MAX_NDIM = 32
 DOUBLE_SIZE = 8
+
+# Linux exposes POSIX shared memory and named semaphores as files here.
+DEV_SHM = "/dev/shm"
 
 
 class ShmemReader:
@@ -25,6 +30,40 @@ class ShmemReader:
         self.mapfile = None
         self.sem = None
         self.sem_ack = None
+        # Identity (inodes) of the objects this reader opened. ShmemWriter
+        # unlinks and re-creates the semaphores on every start, which leaves a
+        # reader attached earlier waiting on the old objects forever; comparing
+        # identities detects that so the reader can re-attach.
+        self._identity = None
+
+    @staticmethod
+    def _inode(path: str):
+        try:
+            return os.stat(path).st_ino
+        except OSError:
+            return None
+
+    def _current_identity(self):
+        """Inodes the names refer to now, or None where /dev/shm is unavailable."""
+        if not os.path.isdir(DEV_SHM):
+            return None
+        return (
+            self._inode(os.path.join(DEV_SHM, self.shmem_name.lstrip("/"))),
+            self._inode(os.path.join(DEV_SHM, "sem." + self.sem_name.lstrip("/"))),
+            self._inode(os.path.join(DEV_SHM, "sem." + self.sem_ack_name.lstrip("/"))),
+        )
+
+    def writer_recreated(self) -> bool:
+        """True if a name no longer refers to the object this reader holds
+        (the writer restarted and re-created it)."""
+        if self._identity is None:
+            return False
+        return self._current_identity() != self._identity
+
+    def reopen(self) -> bool:
+        """Release the current handles and attach to the writer's objects."""
+        self.cleanup()
+        return self.initialize()
 
     def initialize(self) -> bool:
         """Initialize shared memory connection, retrying until the writer creates resources."""
@@ -75,29 +114,58 @@ class ShmemReader:
                     file=sys.stderr,
                 )
 
+            self._identity = self._current_identity()
+
             return True
         except Exception as e:
             print(f"Failed to initialize: {e}", file=sys.stderr)
             return False
 
-    def wait_for_data(self):
-        """Block until the writer signals new data is ready."""
-        if self.sem is not None:
+    def wait_for_data(self, timeout: float | None = None) -> bool:
+        """Wait until the writer signals new data is ready.
+
+        With timeout=None, block indefinitely and return True. Otherwise wait
+        at most timeout seconds and return False if nothing arrived (where the
+        platform lacks semaphore timeouts this blocks).
+        """
+        if self.sem is None:
+            return False
+        if timeout is None or not SEMAPHORE_TIMEOUT_SUPPORTED:
             self.sem.acquire()
+            return True
+        try:
+            self.sem.acquire(timeout)
+            return True
+        except BusyError:
+            return False
 
     def acknowledge_data(self):
         """Signal that the reader has finished consuming the data."""
         if self.sem_ack is not None:
             self.sem_ack.release()
 
-    def receive(self) -> np.ndarray | tuple[np.ndarray, int] | None:
+    def receive(self, reopen_check_sec: float | None = None
+                ) -> np.ndarray | tuple[np.ndarray, int] | None:
         """Wait for a frame, read it and acknowledge it.
 
         The acknowledgment is sent even when the frame is malformed or
         reading fails, so a bad frame never leaves the writer blocked.
         Returns the same values as read_data().
+
+        With reopen_check_sec set, wait in steps of that many seconds and,
+        while idle, re-attach if the writer re-created the shared memory or
+        semaphores (it does so on every start), so the reader may be started
+        before or after the writer and survives writer restarts.
         """
-        self.wait_for_data()
+        if reopen_check_sec is None:
+            self.wait_for_data()
+        else:
+            while not self.wait_for_data(timeout=reopen_check_sec):
+                if self.writer_recreated():
+                    print("Writer re-created shared memory/semaphores; re-attaching",
+                          file=sys.stderr)
+                    if not self.reopen():
+                        raise RuntimeError("Failed to re-attach to shared memory")
         try:
             return self.read_data()
         finally:
@@ -178,3 +246,5 @@ class ShmemReader:
         if self.sem_ack is not None:
             self.sem_ack.close()
             self.sem_ack = None
+
+        self._identity = None

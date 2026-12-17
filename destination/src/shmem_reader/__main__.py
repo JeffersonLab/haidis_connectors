@@ -17,9 +17,12 @@ def reader_worker(reader_id: int, shmem_name: str, shmem_size: int,
         print(f"[Reader {reader_id}] Failed to initialize", file=sys.stderr)
         return
     print(f"[Reader {reader_id}] Waiting for data...")
+    # While idle, check this often whether the writer re-created the shared
+    # memory/semaphores (it does on every start) and re-attach if so.
+    reopen_check_sec = float(os.getenv("REOPEN_CHECK_SEC", "2"))
     try:
         for iteration in itertools.count():
-            result = reader.receive()
+            result = reader.receive(reopen_check_sec=reopen_check_sec)
             if result is not None:
                 if isinstance(result, tuple):
                     data, data_id = result

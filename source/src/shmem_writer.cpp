@@ -89,7 +89,8 @@ bool ShmemWriter::initialize() {
     return true;
 }
 
-bool ShmemWriter::write_data(const std::vector<double>& data, uint32_t ndim, const std::vector<uint32_t>& dims, uint16_t data_id) {
+bool ShmemWriter::write_data(const std::vector<double>& data, uint32_t ndim, const std::vector<uint32_t>& dims,
+                             uint16_t data_id, int timeout_ms) {
     if (!initialized_) {
         std::cerr << "Shared memory not initialized" << std::endl;
         return false;
@@ -116,8 +117,10 @@ bool ShmemWriter::write_data(const std::vector<double>& data, uint32_t ndim, con
     // Wait until the reader has consumed the previous data, with a timeout.
     // sem_timedwait is not available on macOS, so we poll with sem_trywait.
     {
-        auto deadline = std::chrono::steady_clock::now()
-                        + std::chrono::seconds(WRITE_TIMEOUT_SEC);
+        const auto wait = (timeout_ms < 0)
+                        ? std::chrono::milliseconds(WRITE_TIMEOUT_SEC * 1000)
+                        : std::chrono::milliseconds(timeout_ms);
+        auto deadline = std::chrono::steady_clock::now() + wait;
         while (true) {
             if (sem_trywait(sem_ack_) == 0) break;
             if (errno == EINTR)  return false;
